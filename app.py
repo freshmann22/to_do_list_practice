@@ -1,8 +1,8 @@
-"""개인용 할 일 관리 웹앱 (Streamlit 버전).
+"""개인용 할 일 관리 웹앱 (Streamlit 버전) + 키워드 기반 자동 카테고리 분류.
 
-기존 index.html 단일 파일 앱을 Streamlit 파이썬 코드로 변환한 것입니다.
-- 데이터는 브라우저 localStorage 대신 로컬 JSON 파일(tasks.json)에 저장됩니다.
+- 데이터는 로컬 JSON 파일(tasks.json)에 저장됩니다.
 - 추가 / 수정 / 삭제 / 완료 체크 / 전체·카테고리별 진행률 / 필터 기능을 제공합니다.
+- 할 일 제목 속 키워드를 사전과 매칭해 카테고리를 자동 분류합니다(외부 AI/라이브러리 불필요).
 """
 
 import json
@@ -30,6 +30,51 @@ CATEGORIES = [
 
 MAX_TITLE_LENGTH = 100
 
+# 자동 분류를 의미하는 특수 값 (드롭다운 선택지)
+AUTO_CATEGORY = "__auto__"
+
+# ===== 카테고리별 키워드 사전 =====
+# 제목에 아래 키워드가 포함되면 해당 카테고리로 분류한다.
+# 여러 카테고리가 매칭되면 매칭 개수가 가장 많은 카테고리를, 동점이면 CATEGORIES 순서를 따른다.
+CATEGORY_KEYWORDS = {
+    "업무": [
+        "회의", "미팅", "보고서", "보고", "업무", "프로젝트", "이메일", "메일",
+        "발표", "기획", "마감", "결재", "출장", "거래처", "계약", "클라이언트",
+        "회사", "팀", "면접", "업무회의", "품의", "리뷰", "정산",
+    ],
+    "개인": [
+        "개인", "다이어리", "일기", "목표", "자기계발", "루틴", "회고", "계획세우기",
+    ],
+    "공부": [
+        "공부", "학습", "강의", "수업", "시험", "과제", "숙제", "논문", "독서", "책",
+        "영어", "코딩", "인강", "자격증", "복습", "예습", "문제풀이", "스터디", "토익",
+    ],
+    "건강": [
+        "운동", "헬스", "요가", "러닝", "조깅", "산책", "걷기", "병원", "약", "건강검진",
+        "다이어트", "스트레칭", "물마시기", "수면", "명상", "pt", "필라테스", "치과",
+    ],
+    "재무": [
+        "재무", "저축", "적금", "투자", "주식", "예산", "가계부", "세금", "공과금",
+        "카드값", "대출", "월세", "보험", "송금", "환전", "재테크", "연말정산",
+    ],
+    "가사": [
+        "청소", "빨래", "설거지", "요리", "정리정돈", "분리수거", "쓰레기", "집안일",
+        "화분", "이불", "걸레질", "정리", "세탁",
+    ],
+    "쇼핑": [
+        "쇼핑", "구매", "주문", "장보기", "마트", "배송", "택배", "온라인쇼핑",
+        "구입", "결제", "사기",
+    ],
+    "취미": [
+        "취미", "게임", "영화", "드라마", "음악", "그림", "등산", "여행", "사진",
+        "악기", "넷플릭스", "유튜브", "공연", "전시", "캠핑", "낚시",
+    ],
+    "관계": [
+        "친구", "가족", "부모님", "연락", "전화", "만남", "약속", "데이트", "생일",
+        "선물", "모임", "결혼식", "축하", "안부", "문자", "가족모임",
+    ],
+}
+
 
 # ===== 유틸 =====
 def now_iso():
@@ -52,6 +97,29 @@ def format_date(iso):
         return ""
 
 
+def classify_category(title):
+    """제목 속 키워드를 사전과 매칭해 카테고리를 자동 분류한다.
+
+    반환: (카테고리명, 매칭된 키워드 리스트)
+    매칭이 전혀 없으면 ("기타", []).
+    """
+    text = (title or "").lower().replace(" ", "")
+    best_cat = "기타"
+    best_hits = []
+    best_count = 0
+
+    # CATEGORIES 순서대로 검사 → 동점 시 앞선 카테고리가 우선
+    for cat in CATEGORIES:
+        keywords = CATEGORY_KEYWORDS.get(cat, [])
+        hits = [kw for kw in keywords if kw.replace(" ", "") in text]
+        if len(hits) > best_count:
+            best_count = len(hits)
+            best_cat = cat
+            best_hits = hits
+
+    return best_cat, best_hits
+
+
 # ===== 데이터(JSON 파일) 처리 =====
 def normalize_tasks(arr):
     """손상 가능성이 있는 배열을 유효한 할 일 목록으로 정리한다.
@@ -64,7 +132,6 @@ def normalize_tasks(arr):
     changed = False
 
     for item in arr:
-        # 딕셔너리가 아니거나 제목이 없으면 복구 불가 → 제외
         if not isinstance(item, dict):
             changed = True
             continue
@@ -73,20 +140,17 @@ def normalize_tasks(arr):
             changed = True
             continue
 
-        # id 보정: 문자열이 아니거나 중복이면 새로 생성
         item_id = item.get("id")
         if not isinstance(item_id, str) or not item_id or item_id in seen_ids:
             item_id = generate_id()
             changed = True
         seen_ids.add(item_id)
 
-        # 카테고리 보정: 정의된 목록에 없으면 "기타"
         category = item.get("category")
         if category not in CATEGORIES:
             category = "기타"
             changed = True
 
-        # completed 보정: 엄격한 bool
         completed = item.get("completed") is True
         if completed != item.get("completed"):
             changed = True
@@ -126,7 +190,6 @@ def load_tasks():
         normalized, changed = normalize_tasks(parsed)
         if changed:
             st.session_state["notice"] = "일부 손상된 할 일 데이터를 정리하고 불러왔습니다."
-            # 정리된 데이터를 다시 저장해 반복 경고 방지 (self-heal)
             _write_tasks(normalized)
         return normalized
     except (json.JSONDecodeError, ValueError, OSError):
@@ -149,10 +212,26 @@ def save_tasks():
 
 # ===== 할 일 조작 (CRUD) =====
 def add_task(title, category):
+    """할 일 추가. category가 AUTO_CATEGORY이면 제목으로 자동 분류한다."""
     title = (title or "").strip()
     if title == "":
         st.session_state["notice"] = "할 일 제목을 입력해 주세요."
         return
+
+    if category == AUTO_CATEGORY:
+        category, hits = classify_category(title)
+        if hits:
+            st.session_state["notice"] = (
+                f"'{title}' → 키워드 {', '.join(hits[:3])} 감지, "
+                f"'{category}' 카테고리로 자동 분류했습니다."
+            )
+        else:
+            st.session_state["notice"] = (
+                f"'{title}' → 매칭 키워드가 없어 '기타'로 분류했습니다."
+            )
+    else:
+        st.session_state["notice"] = ""
+
     now = now_iso()
     st.session_state.tasks.append(
         {
@@ -165,7 +244,6 @@ def add_task(title, category):
         }
     )
     save_tasks()
-    st.session_state["notice"] = ""
 
 
 def toggle_complete(task_id):
@@ -182,6 +260,11 @@ def save_edit(task_id, new_title, new_category):
     if new_title == "":
         st.session_state["notice"] = "할 일 제목을 입력해 주세요."
         return
+
+    # 수정 시에도 자동 분류 지원
+    if new_category == AUTO_CATEGORY:
+        new_category, _ = classify_category(new_title)
+
     for t in st.session_state.tasks:
         if t["id"] == task_id:
             t["title"] = new_title[:MAX_TITLE_LENGTH]
@@ -226,6 +309,13 @@ def init_state():
 
 
 # ===== 렌더링 =====
+def category_label(value):
+    """드롭다운 표시용 라벨."""
+    if value == AUTO_CATEGORY:
+        return "🤖 자동 분류(키워드)"
+    return value
+
+
 def render_summary():
     total = len(st.session_state.tasks)
     completed = sum(1 for t in st.session_state.tasks if t["completed"])
@@ -261,7 +351,6 @@ def _render_task_row(task):
     with st.container(border=True):
         cols = st.columns([0.08, 0.62, 0.30])
 
-        # 완료 체크박스
         checked = cols[0].checkbox(
             "완료",
             value=task["completed"],
@@ -272,16 +361,11 @@ def _render_task_row(task):
             toggle_complete(task["id"])
             st.rerun()
 
-        # 제목 + 메타
         title = task["title"]
-        if task["completed"]:
-            title_md = f"~~{title}~~"
-        else:
-            title_md = f"**{title}**"
+        title_md = f"~~{title}~~" if task["completed"] else f"**{title}**"
         cols[1].markdown(title_md)
         cols[1].caption(f"🏷 {task['category']} · 📅 {format_date(task['createdAt'])}")
 
-        # 액션 버튼
         b1, b2 = cols[2].columns(2)
         if b1.button("수정", key=f"edit-{task['id']}", use_container_width=True):
             st.session_state.editing_id = task["id"]
@@ -300,10 +384,13 @@ def _render_edit_row(task):
             max_chars=MAX_TITLE_LENGTH,
             key=f"edit-title-{task['id']}",
         )
+        # 현재 카테고리 + 자동 분류 옵션
+        edit_options = CATEGORIES + [AUTO_CATEGORY]
         new_category = st.selectbox(
             "카테고리 수정",
-            CATEGORIES,
-            index=CATEGORIES.index(task["category"]) if task["category"] in CATEGORIES else 0,
+            edit_options,
+            index=edit_options.index(task["category"]) if task["category"] in edit_options else 0,
+            format_func=category_label,
             key=f"edit-cat-{task['id']}",
         )
         b1, b2 = st.columns(2)
@@ -340,9 +427,8 @@ def main():
     init_state()
 
     st.title("할 일 관리")
-    st.caption("할 일을 추가하고 진행 상황을 한눈에 관리하세요.")
+    st.caption("할 일을 추가하고 진행 상황을 한눈에 관리하세요. 카테고리는 키워드로 자동 분류됩니다.")
 
-    # 안내 메시지
     if st.session_state.get("notice"):
         st.warning(st.session_state["notice"])
 
@@ -358,25 +444,32 @@ def main():
             new_title = col1.text_input(
                 "할 일 제목",
                 max_chars=MAX_TITLE_LENGTH,
-                placeholder="할 일을 입력하세요",
+                placeholder="예: 팀 회의 자료 준비, 헬스장 가기, 장보기...",
                 label_visibility="collapsed",
             )
+            # 자동 분류를 기본값(첫 항목)으로, 직접 선택도 가능
+            input_options = [AUTO_CATEGORY] + CATEGORIES
             new_category = col2.selectbox(
                 "카테고리",
-                CATEGORIES,
+                input_options,
+                format_func=category_label,
                 label_visibility="collapsed",
             )
             submitted = st.form_submit_button("추가", use_container_width=True)
             if submitted:
                 add_task(new_title, new_category)
                 st.rerun()
+        st.caption(
+            "🤖 자동 분류를 선택하면 제목 속 키워드로 카테고리를 정합니다. "
+            "직접 카테고리를 골라 지정할 수도 있습니다."
+        )
 
     # 3. 필터
     with st.container(border=True):
         st.subheader("필터")
         col1, col2 = st.columns([0.6, 0.4])
         status_label = {"all": "전체", "active": "진행 중", "completed": "완료"}
-        status = col1.radio(
+        col1.radio(
             "상태 필터",
             options=list(status_label.keys()),
             format_func=lambda k: status_label[k],
